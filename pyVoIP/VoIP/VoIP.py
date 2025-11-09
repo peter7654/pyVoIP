@@ -479,6 +479,7 @@ class VoIPPhone:
         sipPort=5060,
         rtpPortLow=10000,
         rtpPortHigh=20000,
+        sipDomain: Optional[str] = None,
     ):
         if rtpPortLow > rtpPortHigh:
             raise InvalidRangeError("'rtpPortHigh' must be >= 'rtpPortLow'")
@@ -517,6 +518,7 @@ class VoIPPhone:
             myPort=sipPort,
             callCallback=self.callback,
             fatalCallback=self.fatal,
+            sip_domain=sipDomain,
         )
 
     def callback(self, request: SIP.SIPMessage) -> None:

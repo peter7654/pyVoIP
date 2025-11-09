@@ -370,6 +370,31 @@ class SIPMessage:
 
         return data
 
+    def debug_summary(self) -> str:
+        """
+        Returns a compact summary for debug logging.
+        """
+        if self.type == SIPMessageType.RESPONSE:
+            msg_type = f"RESPONSE: {int(self.status)} {self.status.phrase}"
+        else:
+            msg_type = f"REQUEST: {self.method}"
+
+        call_id = self.headers.get('Call-ID', 'N/A')
+        cseq = self.headers.get('CSeq', 'N/A')
+        from_header = self.headers.get('From', {})
+        to_header = self.headers.get('To', {})
+
+        from_str = from_header.get('raw', 'N/A') if isinstance(from_header, dict) else str(from_header)
+        to_str = to_header.get('raw', 'N/A') if isinstance(to_header, dict) else str(to_header)
+
+        return (
+            f"{msg_type}\n"
+            f"  Call-ID: {call_id}\n"
+            f"  CSeq: {cseq}\n"
+            f"  From: {from_str}\n"
+            f"  To: {to_str}"
+        )
+
     def parse(self, data: bytes) -> None:
         try:
             headers, body = data.split(b"\r\n\r\n")
@@ -460,7 +485,7 @@ class SIPMessage:
             self.headers[header] = data.split(", ")
         elif header == "Content-Length":
             self.headers[header] = int(data)
-        elif header == "WWW-Authenticate" or header == "Authorization":
+        elif header in ("WWW-Authenticate", "Authorization", "Proxy-Authenticate", "Proxy-Authorization"):
             data = data.replace("Digest ", "")
             row_data = self.auth_match.findall(data)
             header_data = {}
@@ -621,7 +646,7 @@ class SIPMessage:
                     d = data.split(":")
                     self.body[header] = {"method": d[0], "key": d[1]}
                 else:
-                    self.body[header] = {"method": d}
+                    self.body[header] = {"method": data}
             elif header == "m":
                 # SDP 5.14 Media Descriptions
                 # m=<media> <port>/<number of ports> <proto> <fmt> ...
@@ -811,9 +836,11 @@ class SIPClient:
         myPort=5060,
         callCallback: Optional[Callable[[SIPMessage], None]] = None,
         fatalCallback: Optional[Callable[..., None]] = None,
+        sip_domain: Optional[str] = None,
     ):
         self.NSD = False
         self.server = server
+        self.domain = sip_domain or server
         self.port = port
         self.myIP = myIP
         self.username = username
@@ -855,30 +882,52 @@ class SIPClient:
                 continue
 
     def recv(self) -> None:
+        raw = b""
         try:
             raw = self.s.recv(8192)
             if raw != b"\x00\x00\x00\x00":
                 try:
                     message = SIPMessage(raw)
+                    debug(f"Received SIP message:\n{message.debug_summary()}")
                     debug(message.summary())
                     self.parse_message(message)
+                except SIPParseError as ex:
+                    debug(f"SIP Parse Error: {type(ex).__name__}: {ex}")
+                    if "SIP Version" in str(ex):
+                        # Only try to generate error response if we have a valid message
+                        try:
+                            message = SIPMessage(raw)
+                            request = self.gen_sip_version_not_supported(message)
+                            self.out.sendto(
+                                request.encode("utf8"), (self.server, self.port)
+                            )
+                        except Exception as msg_ex:
+                            debug(f"Could not generate error response: {msg_ex}")
+                    if pyVoIP.DEBUG:
+                        import traceback
+                        debug(f"Full traceback:\n{traceback.format_exc()}")
                 except Exception as ex:
-                    debug(f"Error on header parsing: {ex}")
+                    debug(f"Error parsing SIP message: {type(ex).__name__}: {ex}")
+                    if pyVoIP.DEBUG:
+                        import traceback
+                        debug(f"Raw message:\n{str(raw, 'utf8', errors='replace')}")
+                        debug(f"Full traceback:\n{traceback.format_exc()}")
         except SIPParseError as e:
-            if "SIP Version" in str(e):
-                request = self.gen_sip_version_not_supported(message)
-                self.out.sendto(
-                    request.encode("utf8"), (self.server, self.port)
-                )
-            else:
-                debug(f"SIPParseError in SIP.recv: {type(e)}, {e}")
+            debug(f"SIPParseError in SIP.recv: {type(e).__name__}: {e}")
+            if pyVoIP.DEBUG:
+                import traceback
+                debug(f"Full traceback:\n{traceback.format_exc()}")
         except BlockingIOError:
             # Re-raise BlockingIOError so recv_loop() can release locks and
             # continue
             raise
         except Exception as e:
-            debug(f"SIP.recv error: {type(e)}, {e}\n\n{str(raw, 'utf8')}")
+            debug(f"SIP.recv error: {type(e).__name__}: {e}")
+            if raw:
+                debug(f"Raw message:\n{str(raw, 'utf8', errors='replace')}")
             if pyVoIP.DEBUG:
+                import traceback
+                debug(f"Full traceback:\n{traceback.format_exc()}")
                 raise
 
     def parseMessage(self, message: SIPMessage) -> None:
@@ -907,11 +956,19 @@ class SIPClient:
             ):
                 pass
             else:
+                # Handle unexpected SIP response
                 debug(
-                    "TODO: Add 500 Error on Receiving SIP Response:\r\n"
-                    + message.summary(),
-                    "TODO: Add 500 Error on Receiving SIP Response",
+                    f"Received unhandled SIP Response:\n{message.debug_summary()}\n"
+                    f"\nFull message:\n{message.summary()}",
+                    f"Unhandled SIP Response: {int(message.status)} {message.status.phrase}"
                 )
+                # Pass to callback if available, as it might handle it
+                if self.callCallback is not None:
+                    debug(
+                        f"Passing unhandled response {int(message.status)} to callCallback",
+                        f"Passing to callback: {int(message.status)}"
+                    )
+                    self.callCallback(message)
             self.s.setblocking(True)
             return
         elif message.method == "INVITE":
@@ -1072,21 +1129,17 @@ class SIPClient:
         )
         return self.gen_authorization(request)
 
-    def gen_authorization(self, request: SIPMessage) -> bytes:
+    def gen_authorization(self, request: SIPMessage, uri: Optional[str] = None) -> bytes:
         realm = request.authentication["realm"]
         HA1 = self.username + ":" + realm + ":" + self.password
         HA1 = hashlib.md5(HA1.encode("utf8")).hexdigest()
-        HA2 = (
-            ""
-            + request.headers["CSeq"]["method"]
-            + ":sip:"
-            + self.server
-            + ";transport=UDP"
-        )
-        HA2 = hashlib.md5(HA2.encode("utf8")).hexdigest()
+        # RFC 2617: HA2 = MD5(method:uri)
+        auth_uri = uri or f"sip:{self.domain}"
+        HA2_raw = f"{request.headers['CSeq']['method']}:{auth_uri}"
+        HA2 = hashlib.md5(HA2_raw.encode("utf8")).hexdigest()
         nonce = request.authentication["nonce"]
-        response = (HA1 + ":" + nonce + ":" + HA2).encode("utf8")
-        response = hashlib.md5(response).hexdigest().encode("utf8")
+        response_raw = f"{HA1}:{nonce}:{HA2}".encode("utf8")
+        response = hashlib.md5(response_raw).hexdigest().encode("utf8")
 
         return response
 
@@ -1128,19 +1181,19 @@ class SIPClient:
         return self.gen_first_response(deregister)
 
     def gen_first_response(self, deregister=False) -> str:
-        regRequest = f"REGISTER sip:{self.server} SIP/2.0\r\n"
+        regRequest = f"REGISTER sip:{self.domain} SIP/2.0\r\n"
         regRequest += (
             f"Via: SIP/2.0/UDP {self.myIP}:{self.myPort};"
             + f"branch={self.gen_branch()};rport\r\n"
         )
         regRequest += (
             f'From: "{self.username}" '
-            + f"<sip:{self.username}@{self.server}>;tag="
+            + f"<sip:{self.username}@{self.domain}>;tag="
             + f'{self.tagLibrary["register"]}\r\n'
         )
         regRequest += (
             f'To: "{self.username}" '
-            + f"<sip:{self.username}@{self.server}>\r\n"
+            + f"<sip:{self.username}@{self.domain}>\r\n"
         )
         regRequest += f"Call-ID: {self.gen_call_id()}\r\n"
         regRequest += f"CSeq: {self.registerCounter.next()} REGISTER\r\n"
@@ -1213,24 +1266,24 @@ class SIPClient:
         )
         return self.gen_register(request, deregister)
 
-    def gen_register(self, request: SIPMessage, deregister=False) -> str:
+    def gen_register(self, request: SIPMessage, deregister=False, use_proxy_auth=False) -> str:
         response = str(self.gen_authorization(request), "utf8")
         nonce = request.authentication["nonce"]
         realm = request.authentication["realm"]
 
-        regRequest = f"REGISTER sip:{self.server} SIP/2.0\r\n"
+        regRequest = f"REGISTER sip:{self.domain} SIP/2.0\r\n"
         regRequest += (
             f"Via: SIP/2.0/UDP {self.myIP}:{self.myPort};branch="
             + f"{self.gen_branch()};rport\r\n"
         )
         regRequest += (
             f'From: "{self.username}" '
-            + f"<sip:{self.username}@{self.server}>;tag="
+            + f"<sip:{self.username}@{self.domain}>;tag="
             + f'{self.tagLibrary["register"]}\r\n'
         )
         regRequest += (
             f'To: "{self.username}" '
-            + f"<sip:{self.username}@{self.server}>\r\n"
+            + f"<sip:{self.username}@{self.domain}>\r\n"
         )
         call_id = request.headers.get("Call-ID", self.gen_call_id())
         regRequest += f"Call-ID: {call_id}\r\n"
@@ -1249,10 +1302,12 @@ class SIPClient:
             "Expires: "
             + f"{self.default_expires if not deregister else 0}\r\n"
         )
+        # Use Proxy-Authorization for 407, Authorization for 401
+        auth_header = "Proxy-Authorization" if use_proxy_auth else "Authorization"
         regRequest += (
-            f'Authorization: Digest username="{self.username}",'
+            f'{auth_header}: Digest username="{self.username}",'
             + f'realm="{realm}",nonce="{nonce}",'
-            + f'uri="sip:{self.server};transport=UDP",'
+            + f'uri="sip:{self.domain}",'
             + f'response="{response}",algorithm=MD5\r\n'
         )
         regRequest += "Content-Length: 0"
@@ -1481,7 +1536,7 @@ class SIPClient:
         tag = self.gen_tag()
         self.tagLibrary[call_id] = tag
 
-        invRequest = f"INVITE sip:{number}@{self.server} SIP/2.0\r\n"
+        invRequest = f"INVITE sip:{number}@{self.domain} SIP/2.0\r\n"
         invRequest += (
             f"Via: SIP/2.0/UDP {self.myIP}:{self.myPort};branch="
             + f"{branch}\r\n"
@@ -1491,8 +1546,8 @@ class SIPClient:
             "Contact: "
             + f"<sip:{self.username}@{self.myIP}:{self.myPort}>\r\n"
         )
-        invRequest += f"To: <sip:{number}@{self.server}>\r\n"
-        invRequest += f"From: <sip:{self.username}@{self.myIP}>;tag={tag}\r\n"
+        invRequest += f"To: <sip:{number}@{self.domain}>\r\n"
+        invRequest += f"From: <sip:{self.username}@{self.domain}>;tag={tag}\r\n"
         invRequest += f"Call-ID: {call_id}\r\n"
         invRequest += f"CSeq: {self.inviteCounter.next()} INVITE\r\n"
         invRequest += f"Allow: {(', '.join(pyVoIP.SIPCompatibleMethods))}\r\n"
@@ -1609,32 +1664,50 @@ class SIPClient:
             debug("Invited")
             response = SIPMessage(self.s.recv(8192))
 
-            while (
-                response.status != SIPStatus(401)
-                and response.status != SIPStatus(100)
-                and response.status != SIPStatus(180)
-            ) or response.headers["Call-ID"] != call_id:
-                if not self.NSD:
-                    break
-                self.parse_message(response)
-                response = SIPMessage(self.s.recv(8192))
+            # Keep receiving until we get a definitive response
+            # 100 Trying is not final - we need to wait for 180, 401, 407, or other final status
+            while True:
+                # Check if this is a non-matching Call-ID or a provisional response we should skip
+                if response.headers["Call-ID"] != call_id:
+                    if not self.NSD:
+                        break
+                    self.parse_message(response)
+                    response = SIPMessage(self.s.recv(8192))
+                    continue
 
-            if response.status == SIPStatus(
-                100
-            ) or response.status == SIPStatus(180):
-                return SIPMessage(invite.encode("utf8")), call_id, sess_id
+                # We have the right Call-ID, check the status
+                if response.status == SIPStatus(401) or response.status == SIPStatus(407):
+                    # Authentication required - break to handle it
+                    break
+                elif response.status == SIPStatus(100):
+                    # 100 Trying - keep waiting for the next response
+                    response = SIPMessage(self.s.recv(8192))
+                    continue
+                elif response.status == SIPStatus(180):
+                    # 180 Ringing - call is progressing, return and let async handling take over
+                    return SIPMessage(invite.encode("utf8")), call_id, sess_id
+                else:
+                    # Some other response - let parse_message handle it
+                    if not self.NSD:
+                        break
+                    self.parse_message(response)
+                    response = SIPMessage(self.s.recv(8192))
+                    continue
             debug(f"Received Response: {response.summary()}")
             ack = self.gen_ack(response)
             self.out.sendto(ack.encode("utf8"), (self.server, self.port))
             debug("Acknowledged")
-            authhash = self.gen_authorization(response)
+            # Build Authorization for INVITE with full Request-URI per RFC 3261
+            invite_uri = f"sip:{number}@{self.domain}"
+            authhash = self.gen_authorization(response, uri=invite_uri)
             nonce = response.authentication["nonce"]
             realm = response.authentication["realm"]
+            # Use Proxy-Authorization for 407, Authorization for 401
+            auth_header = "Proxy-Authorization" if response.status == SIPStatus(407) else "Authorization"
             auth = (
-                f'Authorization: Digest username="{self.username}",realm='
-                + f'"{realm}",nonce="{nonce}",uri="sip:{self.server};'
-                + f'transport=UDP",response="{str(authhash, "utf8")}",'
-                + "algorithm=MD5\r\n"
+                f'{auth_header}: Digest username="{self.username}",realm='
+                + f'"{realm}",nonce="{nonce}",uri="{invite_uri}",'
+                + f'response="{str(authhash, "utf8")}",algorithm=MD5\r\n'
             )
 
             hexindex = (
@@ -1653,6 +1726,17 @@ class SIPClient:
             )
 
             self.out.sendto(invite.encode("utf8"), (self.server, self.port))
+            debug("Authenticated INVITE sent, waiting for response...")
+
+            # Wait for response to authenticated INVITE (100 Trying or 180 Ringing)
+            response = SIPMessage(self.s.recv(8192))
+            while response.headers["Call-ID"] != call_id:
+                if not self.NSD:
+                    break
+                self.parse_message(response)
+                response = SIPMessage(self.s.recv(8192))
+
+            debug(f"Received response to authenticated INVITE: {response.summary()}")
 
             return SIPMessage(invite.encode("utf8")), call_id, sess_id
 
@@ -1845,8 +1929,41 @@ class SIPClient:
 
         if response.status == SIPStatus(407):
             # Proxy Authentication Required
-            # TODO: implement
-            debug("Proxy auth required")
+            debug("Proxy auth required, sending registration with Proxy-Authorization")
+            regRequest = self.gen_register(response, use_proxy_auth=True)
+            self.out.sendto(
+                regRequest.encode("utf8"), (self.server, self.port)
+            )
+            ready = select.select([self.s], [], [], self.register_timeout)
+            if ready[0]:
+                resp = self.s.recv(8192)
+                response = SIPMessage(resp)
+                response = self.trying_timeout_check(response)
+                if response.status == SIPStatus(407):
+                    # At this point, it's reasonable to assume that
+                    # this is caused by invalid credentials.
+                    debug("=" * 50)
+                    debug("Proxy Authentication Required, SIP Message Log:\n")
+                    debug("SENT")
+                    debug(firstRequest)
+                    debug("\nRECEIVED")
+                    debug(first_response.summary())
+                    debug("\nSENT (DO NOT SHARE THIS PACKET)")
+                    debug(regRequest)
+                    debug("\nRECEIVED")
+                    debug(response.summary())
+                    debug("=" * 50)
+                    raise InvalidAccountInfoError(
+                        "Invalid Username or "
+                        + "Password for SIP proxy "
+                        + f"{self.server}:"
+                        + f"{self.myPort}"
+                    )
+                elif response.status == SIPStatus(400):
+                    # Bad Request
+                    self._handle_bad_request()
+            else:
+                raise TimeoutError("Registering on SIP Server timed out")
 
         # TODO: This must be done more reliable
         if response.status not in [
